@@ -6,11 +6,14 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientConfigurationNetworkin
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientConfigurationPacketListenerImpl;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.custom.BrandPayload;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
+
+import java.lang.reflect.Method;
 
 /**
  * The Horizon handshake, spoken from inside the configuration phase.
@@ -60,12 +63,9 @@ public final class HorizonHandshake {
 
     /** Called once from the client initializer, before any connection exists. */
     public static void register() {
-        PayloadTypeRegistry.clientboundConfiguration()
-                .registerLarge(PAYLOADS_S2C, RawPayload.codec(PAYLOADS_S2C), 1_048_576);
-        PayloadTypeRegistry.serverboundConfiguration()
-                .register(PAYLOADS_C2S, RawPayload.codec(PAYLOADS_C2S));
-        PayloadTypeRegistry.serverboundConfiguration()
-                .register(MOD_LIST_C2S, RawPayload.codec(MOD_LIST_C2S));
+        configurationS2C().register(PAYLOADS_S2C, RawPayload.codec(PAYLOADS_S2C));
+        configurationC2S().register(PAYLOADS_C2S, RawPayload.codec(PAYLOADS_C2S));
+        configurationC2S().register(MOD_LIST_C2S, RawPayload.codec(MOD_LIST_C2S));
 
         ClientConfigurationNetworking.registerGlobalReceiver(PAYLOADS_S2C,
                 (payload, context) -> onServerPayload(payload.data()));
@@ -73,6 +73,32 @@ public final class HorizonHandshake {
             announced = false;
             offered = false;
         });
+    }
+
+    /**
+     * Fabric named these factories differently across the 1.21 line
+     * ({@code configurationS2C}) and 26.x ({@code clientboundConfiguration}).
+     * Resolve whichever this API has.
+     */
+    @SuppressWarnings("unchecked")
+    private static PayloadTypeRegistry<FriendlyByteBuf> registry(String... names) {
+        for (String name : names) {
+            try {
+                Method method = PayloadTypeRegistry.class.getMethod(name);
+                return (PayloadTypeRegistry<FriendlyByteBuf>) method.invoke(null);
+            } catch (ReflectiveOperationException ignored) {
+                // try the next spelling
+            }
+        }
+        throw new IllegalStateException("No configuration payload registry on this Fabric API");
+    }
+
+    private static PayloadTypeRegistry<FriendlyByteBuf> configurationS2C() {
+        return registry("clientboundConfiguration", "configurationS2C");
+    }
+
+    private static PayloadTypeRegistry<FriendlyByteBuf> configurationC2S() {
+        return registry("serverboundConfiguration", "configurationC2S");
     }
 
     /** Called from the mixin before vanilla handles a configuration payload. */

@@ -6,3 +6,4 @@ logs/
 *.iml
 .idea/
 .vscode/
+dist/

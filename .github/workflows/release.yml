@@ -1,10 +1,10 @@
-name: Build and release
+name: Build and release every version
 
 on:
   workflow_dispatch:
     inputs:
       force:
-        description: Rebuild and overwrite the release for the current Minecraft version
+        description: Rebuild every jar and overwrite the single release's assets
         type: boolean
         default: false
   schedule:
@@ -19,168 +19,132 @@ permissions:
   issues: write
 
 concurrency:
-  group: release
+  group: release-all
   cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    outputs:
-      latest: ${{ steps.mc.outputs.latest }}
-      current: ${{ steps.mc.outputs.current }}
-      changed: ${{ steps.mc.outputs.changed }}
-      mod_version: ${{ steps.ver.outputs.mod_version }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Read the newest Minecraft release
-        id: mc
-        run: |
-          set -euo pipefail
-          latest="$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json \
-            | jq -r '[.versions[] | select(.type == "release")][0].id')"
-          current="$(sed -n 's/^minecraft_version=//p' gradle.properties)"
-          echo "latest=$latest" >> "$GITHUB_OUTPUT"
-          echo "current=$current" >> "$GITHUB_OUTPUT"
-          if [ "$latest" != "$current" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Read the mod version
-        id: ver
-        run: echo "mod_version=$(sed -n 's/^mod_version=//p' gradle.properties)" >> "$GITHUB_OUTPUT"
-
-  release:
-    needs: check
-    runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    outputs:
+      latest: ${{ steps.gate.outputs.latest }}
+      run: ${{ steps.gate.outputs.run }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Decide whether to build
         id: gate
         run: |
           set -euo pipefail
+          latest="$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json \
+            | jq -r '[.versions[] | select(.type == "release")][0].id')"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
           run=false
-          if [ "${{ needs.check.outputs.changed }}" = "true" ]; then
-            run=true
-          fi
           if [ "${{ github.event_name }}" = "push" ]; then
             run=true
           fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force }}" = "true" ]; then
             run=true
           fi
-          if [ "$run" = "false" ]; then
-            tag="v${{ needs.check.outputs.mod_version }}+mc${{ needs.check.outputs.latest }}"
-            if ! gh release view "$tag" >/dev/null 2>&1; then
-              run=true
-            fi
+          if ! grep -q "^${latest}|" tools/versions.tsv; then
+            run=true
           fi
+
+          ver="$(sed -n 's/^mod_version=//p' gradle.properties)"
+          assets="$(gh release view "v${ver}" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          if ! grep -q "mc${latest}.jar" <<< "$assets"; then
+            run=true
+          fi
+
           echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "Build needed: $run"
+          echo "latest=$latest run=$run"
+
+  build:
+    needs: check
+    if: needs.check.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-java@v4
-        if: steps.gate.outputs.run == 'true'
         with:
           distribution: temurin
           java-version: "25"
 
-      - name: Move the pin to the newest Minecraft
-        if: steps.gate.outputs.run == 'true' && needs.check.outputs.changed == 'true'
-        run: |
-          set -euo pipefail
-          mc="${{ needs.check.outputs.latest }}"
-          echo "New Minecraft release: $mc"
-          sed -i "s/^minecraft_version=.*/minecraft_version=$mc/" gradle.properties
-          sed -i "s/\"minecraft\": \"[^\"]*\"/\"minecraft\": \"$mc\"/" src/main/resources/fabric.mod.json
+      - name: Add the newest version to the matrix
+        run: ./tools/add-version.sh "${{ needs.check.outputs.latest }}"
 
-          loom="$(curl -fsSL https://maven.fabricmc.net/net/fabricmc/fabric-loom/maven-metadata.xml \
-            | grep -o '<version>[^<]*' | sed 's/<version>//' \
-            | grep -vE -- '-(SNAPSHOT|alpha|beta|rc)' | sort -V | tail -1)"
-          if [ -n "$loom" ]; then
-            echo "Newest Fabric Loom: $loom"
-            sed -i "s/^loom_version=.*/loom_version=$loom/" gradle.properties
+      - name: Build every version
+        run: ./tools/build-all.sh
+
+      - name: Commit the added version
+        run: |
+          if ! git diff --quiet -- tools/versions.tsv; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add tools/versions.tsv
+            git commit -m "Add Minecraft ${{ needs.check.outputs.latest }} to the matrix"
+            git push
           fi
 
-          api="$(curl -fsSL --get https://api.modrinth.com/v2/project/fabric-api/version \
-            --data-urlencode "game_versions=[\"$mc\"]" \
-            --data-urlencode 'loaders=["fabric"]' \
-            | jq -r --arg mc "$mc" '([.[] | select(.version_number | endswith("+" + $mc))][0].version_number) // (.[0].version_number // empty)')"
-          if [ -n "$api" ]; then
-            echo "Newest Fabric API for $mc: $api"
-            sed -i "s/^fabric_api_version=.*/fabric_api_version=$api/" gradle.properties
-          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
 
-      - name: Build
-        id: build
-        if: steps.gate.outputs.run == 'true'
-        continue-on-error: true
-        run: ./gradlew build --no-daemon
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: build/logs/
 
-      - name: Commit the version bump
-        if: steps.gate.outputs.run == 'true' && steps.build.outcome == 'success' && needs.check.outputs.changed == 'true'
+      - name: Report a failed version
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add gradle.properties src/main/resources/fabric.mod.json
-          git commit -m "Build for Minecraft ${{ needs.check.outputs.latest }}"
-          git push
-
-      - name: Publish the release
-        if: steps.gate.outputs.run == 'true' && steps.build.outcome == 'success'
-        run: |
-          set -euo pipefail
-          mc="${{ needs.check.outputs.latest }}"
-          ver="${{ needs.check.outputs.mod_version }}"
-          jar="build/libs/fakehorizon-${ver}.jar"
-          sha="$(sha256sum "$jar" | awk '{print $1}')"
-          printf '%s  %s\n' "$sha" "$(basename "$jar")" > "${jar}.sha256"
-          {
-            echo "Automated build for **Minecraft ${mc}**."
-            echo
-            echo "FakeHorizon answers the Horizon client handshake: the brand, the"
-            echo "\`horizon:payloads\` Query, an empty mod list, and the Offer the server"
-            echo "waits for. It only acts on servers that name themselves \`horizon\`."
-            echo
-            echo "It compiled against the newest Fabric API, but it has not been played"
-            echo "on a server yet, so it ships as a pre-release. Try it and promote it"
-            echo "from the releases page once it works."
-            echo
-            echo "Install: Fabric Loader for ${mc} plus Fabric API, then drop the jar"
-            echo "into \`mods/\`."
-            echo
-            echo "This mod is for **${mc} only**; Minecraft mods are built per game"
-            echo "version."
-            echo
-            echo "\`SHA-256: ${sha}\`"
-          } > release-notes.md
-          tag="v${ver}+mc${mc}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$jar" "${jar}.sha256" --clobber
-          else
-            gh release create "$tag" "$jar" "${jar}.sha256" \
-              --target main \
-              --title "FakeHorizon ${ver} for Minecraft ${mc}" \
-              --notes-file release-notes.md \
-              --prerelease
-          fi
-
-      - name: Report a broken build
-        if: steps.gate.outputs.run == 'true' && steps.build.outcome != 'success' && needs.check.outputs.changed == 'true'
-        run: |
-          set -euo pipefail
-          title="Build for Minecraft ${{ needs.check.outputs.latest }} failed"
-          body="The scheduled release build for Minecraft ${{ needs.check.outputs.latest }} failed. The mod likely needs a source port before it can ship for this version. See the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+          title="Build failed for one or more Minecraft versions"
+          body="The matrix build failed. See the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) and the \`build-logs\` artifact."
           existing="$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"
           else
             gh issue create --title "$title" --body "$body"
+          fi
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Write the release notes
+        run: ./tools/release-notes.sh > release-notes.md
+
+      - name: Publish the single release
+        run: |
+          set -euo pipefail
+          ver="$(sed -n 's/^mod_version=//p' gradle.properties)"
+          latest="$(tail -1 tools/versions.tsv | cut -d'|' -f1)"
+          tag="v${ver}"
+          title="FakeHorizon ${ver} — Minecraft 1.21 to ${latest}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.jar dist/SHA256SUMS --clobber
+            gh release edit "$tag" --title "$title" --notes-file release-notes.md
+          else
+            gh release create "$tag" dist/*.jar dist/SHA256SUMS \
+              --target main \
+              --title "$title" \
+              --notes-file release-notes.md
           fi
