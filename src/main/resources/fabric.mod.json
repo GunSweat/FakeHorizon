@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "fakehorizon",
+  "version": "${version}",
+  "name": "FakeHorizon",
+  "description": "Answers the Horizon client handshake (brand + horizon:payloads negotiation) so a Fabric client can join horizon-clients-only servers.",
+  "authors": [
+    "gunsweat"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.fakehorizon.FakeHorizonClient"
+    ]
+  },
+  "mixins": [
+    {
+      "config": "fakehorizon.mixins.json",
+      "environment": "client"
+    }
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.0",
+    "fabric-api": "*",
+    "minecraft": "26.3"
+  }
+}
