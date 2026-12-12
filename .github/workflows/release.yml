@@ -86,10 +86,19 @@ jobs:
           echo "New Minecraft release: $mc"
           sed -i "s/^minecraft_version=.*/minecraft_version=$mc/" gradle.properties
           sed -i "s/\"minecraft\": \"[^\"]*\"/\"minecraft\": \"$mc\"/" src/main/resources/fabric.mod.json
+
+          loom="$(curl -fsSL https://maven.fabricmc.net/net/fabricmc/fabric-loom/maven-metadata.xml \
+            | grep -o '<version>[^<]*' | sed 's/<version>//' \
+            | grep -vE -- '-(SNAPSHOT|alpha|beta|rc)' | sort -V | tail -1)"
+          if [ -n "$loom" ]; then
+            echo "Newest Fabric Loom: $loom"
+            sed -i "s/^loom_version=.*/loom_version=$loom/" gradle.properties
+          fi
+
           api="$(curl -fsSL --get https://api.modrinth.com/v2/project/fabric-api/version \
             --data-urlencode "game_versions=[\"$mc\"]" \
             --data-urlencode 'loaders=["fabric"]' \
-            | jq -r '.[0].version_number // empty')"
+            | jq -r --arg mc "$mc" '([.[] | select(.version_number | endswith("+" + $mc))][0].version_number) // (.[0].version_number // empty)')"
           if [ -n "$api" ]; then
             echo "Newest Fabric API for $mc: $api"
             sed -i "s/^fabric_api_version=.*/fabric_api_version=$api/" gradle.properties

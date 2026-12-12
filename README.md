@@ -1,6 +1,6 @@
 # FakeHorizon
 
-A client-side Fabric mod for Minecraft **26.3** that answers the Horizon client
+A client-side Fabric mod for Minecraft **26.4** that answers the Horizon client
 handshake, so a normal Java/Fabric client can join a Horizon server that has
 `horizon-clients-only = true`.
 
@@ -48,19 +48,23 @@ so vanilla servers never see anything unusual.
 
 ## Built and tested
 
-Built with the current 26.3 toolchain:
+Built with the current 26.4 toolchain:
 
 | Piece | Version |
 |---|---|
-| Minecraft | 26.3 (unobfuscated — no mappings artifact) |
-| Fabric Loom | 1.19.6 |
+| Minecraft | 26.4 (unobfuscated — no mappings artifact) |
+| Fabric Loom | 1.19.7 |
 | Gradle | 9.8.2 |
-| JDK | 25 (Temurin 25.0.5.1) |
+| JDK | 25 |
 | Fabric Loader | 0.20.1 |
-| Fabric API | 0.167.0+26.3 |
+| Fabric API | 0.169.3+26.4 |
 
 `gradle build` passes, including four codec tests that assert the exact Query,
 Offer and mod-list bytes.
+
+Each release targets exactly one Minecraft version; the newest one is built and
+published automatically when Mojang ships a new release (see
+`.github/workflows/release.yml`).
 
 ## Build it yourself
 
@@ -73,9 +77,9 @@ Needs JDK 25 on the path. The jar is `build/libs/fakehorizon-1.0.0.jar`.
 
 ## Install
 
-1. Install **Fabric Loader** for Minecraft **26.3** (Prism / Modrinth App both
-   have it under Game version 26.3 → Loader Fabric).
-2. Put **Fabric API** for 26.3 and `fakehorizon-1.0.0.jar` in `.minecraft/mods/`.
+1. Install **Fabric Loader** for Minecraft **26.4** (Prism / Modrinth App both
+   have it under Game version 26.4 → Loader Fabric).
+2. Put **Fabric API** for 26.4 and `fakehorizon-1.0.0.jar` in `.minecraft/mods/`.
 3. Join the server. `logs/latest.log` shows:
 
 ```
@@ -88,8 +92,8 @@ Meteor's brand spoof can stay on or off; this mod sends its own brand.
 
 ## Why the code looks like this
 
-26.3 changed custom payloads in two ways that matter here, and both are
-verified against the real 26.3 jar:
+26.x changed custom payloads in two ways that matter here, and both are
+verified against the real game jar:
 
 - `ResourceLocation` is now `net.minecraft.resources.Identifier`, and
   `CustomPayload` is now `CustomPacketPayload`.
