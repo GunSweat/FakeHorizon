@@ -1,0 +1,160 @@
+name: Build and release
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Hourly: a new Minecraft release is picked up within the hour.
+    - cron: "17 * * * *"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      latest: ${{ steps.mc.outputs.latest }}
+      current: ${{ steps.mc.outputs.current }}
+      changed: ${{ steps.mc.outputs.changed }}
+      mod_version: ${{ steps.ver.outputs.mod_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the newest Minecraft release
+        id: mc
+        run: |
+          set -euo pipefail
+          latest="$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json \
+            | jq -r '[.versions[] | select(.type == "release")][0].id')"
+          current="$(sed -n 's/^minecraft_version=//p' gradle.properties)"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          if [ "$latest" != "$current" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Read the mod version
+        id: ver
+        run: echo "mod_version=$(sed -n 's/^mod_version=//p' gradle.properties)" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: check
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether to build
+        id: gate
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "${{ github.event_name }}" = "schedule" ] \
+             && [ "${{ needs.check.outputs.changed }}" != "true" ]; then
+            tag="v${{ needs.check.outputs.mod_version }}+mc${{ needs.check.outputs.current }}"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Build needed: $run"
+
+      - uses: actions/setup-java@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Move the pin to the newest Minecraft
+        if: steps.gate.outputs.run == 'true' && needs.check.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          mc="${{ needs.check.outputs.latest }}"
+          echo "New Minecraft release: $mc"
+          sed -i "s/^minecraft_version=.*/minecraft_version=$mc/" gradle.properties
+          sed -i "s/\"minecraft\": \"[^\"]*\"/\"minecraft\": \"$mc\"/" src/main/resources/fabric.mod.json
+          api="$(curl -fsSL --get https://api.modrinth.com/v2/project/fabric-api/version \
+            --data-urlencode "game_versions=[\"$mc\"]" \
+            --data-urlencode 'loaders=["fabric"]' \
+            | jq -r '.[0].version_number // empty')"
+          if [ -n "$api" ]; then
+            echo "Newest Fabric API for $mc: $api"
+            sed -i "s/^fabric_api_version=.*/fabric_api_version=$api/" gradle.properties
+          fi
+
+      - name: Build
+        id: build
+        if: steps.gate.outputs.run == 'true'
+        continue-on-error: true
+        run: ./gradlew build --no-daemon
+
+      - name: Commit the version bump
+        if: steps.gate.outputs.run == 'true' && steps.build.outcome == 'success' && needs.check.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add gradle.properties src/main/resources/fabric.mod.json
+          git commit -m "Build for Minecraft ${{ needs.check.outputs.latest }}"
+          git push
+
+      - name: Publish the release
+        if: steps.gate.outputs.run == 'true' && steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          mc="${{ needs.check.outputs.latest }}"
+          ver="${{ needs.check.outputs.mod_version }}"
+          jar="build/libs/fakehorizon-${ver}.jar"
+          sha="$(sha256sum "$jar" | awk '{print $1}')"
+          printf '%s  %s\n' "$sha" "$(basename "$jar")" > "${jar}.sha256"
+          {
+            echo "Automated build for **Minecraft ${mc}**."
+            echo
+            echo "It compiled against the newest Fabric API, but it has not been played"
+            echo "on a server yet, so it ships as a pre-release. Try it and promote it"
+            echo "from the releases page once it works."
+            echo
+            echo "Install: Fabric Loader for ${mc} plus Fabric API, then drop the jar"
+            echo "into \`mods/\`."
+            echo
+            echo "This mod is for **${mc} only**; Minecraft mods are built per game"
+            echo "version."
+            echo
+            echo "\`SHA-256: ${sha}\`"
+          } > release-notes.md
+          tag="v${ver}+mc${mc}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$jar" "${jar}.sha256" --clobber
+          else
+            gh release create "$tag" "$jar" "${jar}.sha256" \
+              --target main \
+              --title "FakeHorizon ${ver} for Minecraft ${mc}" \
+              --notes-file release-notes.md \
+              --prerelease
+          fi
+
+      - name: Report a broken build
+        if: steps.gate.outputs.run == 'true' && steps.build.outcome != 'success' && needs.check.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          title="Build for Minecraft ${{ needs.check.outputs.latest }} failed"
+          body="The scheduled release build for Minecraft ${{ needs.check.outputs.latest }} failed. The mod likely needs a source port before it can ship for this version. See the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+          existing="$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
