@@ -2,6 +2,11 @@ name: Build and release
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and overwrite the release for the current Minecraft version
+        type: boolean
+        default: false
   schedule:
     # Hourly: a new Minecraft release is picked up within the hour.
     - cron: "17 * * * *"
@@ -61,12 +66,20 @@ jobs:
         id: gate
         run: |
           set -euo pipefail
-          run=true
-          if [ "${{ github.event_name }}" = "schedule" ] \
-             && [ "${{ needs.check.outputs.changed }}" != "true" ]; then
-            tag="v${{ needs.check.outputs.mod_version }}+mc${{ needs.check.outputs.current }}"
-            if gh release view "$tag" >/dev/null 2>&1; then
-              run=false
+          run=false
+          if [ "${{ needs.check.outputs.changed }}" = "true" ]; then
+            run=true
+          fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            run=true
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force }}" = "true" ]; then
+            run=true
+          fi
+          if [ "$run" = "false" ]; then
+            tag="v${{ needs.check.outputs.mod_version }}+mc${{ needs.check.outputs.latest }}"
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              run=true
             fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
@@ -131,6 +144,10 @@ jobs:
           printf '%s  %s\n' "$sha" "$(basename "$jar")" > "${jar}.sha256"
           {
             echo "Automated build for **Minecraft ${mc}**."
+            echo
+            echo "FakeHorizon answers the Horizon client handshake: the brand, the"
+            echo "\`horizon:payloads\` Query, an empty mod list, and the Offer the server"
+            echo "waits for. It only acts on servers that name themselves \`horizon\`."
             echo
             echo "It compiled against the newest Fabric API, but it has not been played"
             echo "on a server yet, so it ships as a pre-release. Try it and promote it"
